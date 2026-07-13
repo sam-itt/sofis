@@ -11,6 +11,8 @@
 
 #include <SDL2/SDL.h>
 
+#include "SDL_gpu.h"
+#include "attitude-indicator.h"
 #include "base-gauge.h"
 #include "basic-hud.h"
 #include "dialogs/direct-to-dialog.h"
@@ -19,6 +21,7 @@
 #include "resource-manager.h"
 #include "sdl-colors.h"
 #include "widgets/base-widget.h"
+#include "sizes.h"
 
 #if ENABLE_3D
 #include "terrain-viewer.h"
@@ -46,11 +49,14 @@
 #if ENABLE_MOCK
 #include "mock-data-source.h"
 #endif
-
-#define SCREEN_WIDTH 640
-#define SCREEN_HEIGHT 480
-
+/*
+#define SCREEN_WIDTH 1280
+#define SCREEN_HEIGHT 800
+*/
 #define N_COLORS 4
+
+#define ENABLE_DEBUG_HORIZON 0
+
 
 typedef enum{
     MODE_FGREMOTE,
@@ -93,7 +99,7 @@ bool handle_keyboard(SDL_KeyboardEvent *event, Uint32 elapsed)
         case SDLK_SPACE:
             if(event->state == SDL_PRESSED)
                 g_show3d = !g_show3d;
-            hud->attitude->mode = (g_show3d) ? AI_MODE_3D : AI_MODE_2D;
+            attitude_indicator_set_mode(hud->attitude, (g_show3d) ? AI_MODE_3D : AI_MODE_2D);
             break;
         case SDLK_RETURN:
             if(event->state == SDL_PRESSED){
@@ -390,7 +396,7 @@ int main(int argc, char **argv)
 
 #if ENABLE_3D
     TerrainViewer *viewer;
-    viewer = terrain_viewer_new((SCREEN_WIDTH*1.0f)/(SCREEN_HEIGHT*1.0f), -0.20f);
+    viewer = terrain_viewer_new((SCREEN_WIDTH*1.0f)/(SCREEN_HEIGHT*1.0f), -0.25f);
 #endif
 
     done = false;
@@ -407,8 +413,9 @@ int main(int argc, char **argv)
     Uint32 nrender_calls = 0;
 #if ENABLE_3D
     g_show3d = true;
+    attitude_indicator_set_projection_matrix(hud->attitude, viewer->projection);
 #endif
-    hud->attitude->mode = (g_show3d) ? AI_MODE_3D : AI_MODE_2D;
+    attitude_indicator_set_mode(hud->attitude, (g_show3d) ? AI_MODE_3D : AI_MODE_2D);
 
     if(g_mode == MODE_FGREMOTE)
         fg_data_source_banner((FGDataSource*)g_ds);
@@ -481,6 +488,12 @@ int main(int argc, char **argv)
             glDisable(GL_BLEND);
             terrain_viewer_frame(viewer);
             GPU_ResetRendererState(); /*end 3d*/
+#if ENABLE_DEBUG_HORIZON
+            vec2 first, second;
+            if(terrain_viewer_get_debug_horizon(viewer, SCREEN_WIDTH, SCREEN_HEIGHT, first, second)){
+                GPU_Line(rtarget.target, first[0], first[1], second[0], second[1], SDL_GREEN);
+            }
+#endif
         }
 #endif
         render_start = SDL_GetTicks();

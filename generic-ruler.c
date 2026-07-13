@@ -310,6 +310,82 @@ GenericRuler *generic_ruler_init(GenericRuler *self,
 }
 
 /**
+ * @brief Inits a ruler in the same way as generic_ruler_init but also allocates
+ * enough space to draw the markings where they should be.
+ *
+ * see generic_ruler_init() and generic_ruler_init_from_size() for more details
+ * on the parameters.
+ *
+ * @return @p self on success, NULL otherwise.
+ *
+ * @see generic_ruler_init_from_size
+ * @see generic_ruler_init
+ */
+GenericRuler *generic_ruler_init_for_markings(GenericRuler *self,
+                                              int width, int height,
+                                              RulerOrientation orientation,
+                                              RulerDirection direction,
+                                              Location spine_location,
+                                              float base_unit, uint16_t base_unit_px,
+                                              uint8_t base_unit_size, bool base_unit_labeled,
+                                              uint8_t nmultiples, RulerUnitMultiple *multiples,
+                                              Anchor anchor, PCF_Font *markings_font, Location markings_location,
+                                              int text_margin, int8_t markings_precision)
+{
+    int axis_max;
+    int fullw, fullh;
+
+    if(orientation == RulerVertical)
+        assert(anchor.position < height);
+    else
+        assert(anchor.position < width);
+    assert(fmodf(anchor.value,base_unit) == 0); //Anchor must be a multiple of the base unit
+
+    axis_max = orientation == RulerVertical ? height-1 : width-1;
+    self->ops = &generic_ruler_ops;
+
+    GENERIC_STRIP(self)->flags = (StripFlags)(orientation | direction);
+    GENERIC_STRIP(self)->ppv = base_unit_px/base_unit;
+    /*regardless of the orientation, start/end will always be the lower/higher value*/
+    if(direction == RulerGrowAlongAxis){
+        GENERIC_STRIP(self)->start = anchor.value - anchor.position/GENERIC_STRIP(self)->ppv;
+        GENERIC_STRIP(self)->end = anchor.value + (axis_max-anchor.position)/GENERIC_STRIP(self)->ppv;
+    }else{ //RulerGrowAgainstAxis
+        GENERIC_STRIP(self)->start = anchor.value - (axis_max-anchor.position)/GENERIC_STRIP(self)->ppv;
+        GENERIC_STRIP(self)->end = anchor.value + anchor.position/GENERIC_STRIP(self)->ppv;
+    }
+
+    self->core.ruler_area = (SDL_Rect){
+        /*auto-zero x and y*/
+        .w = width,
+        .h = height
+    };
+    if(markings_font != NULL && markings_location != LocationNone){
+        generic_ruler_get_size_request(self, markings_precision, markings_font, markings_location, text_margin, &fullw, &fullh);
+    }else{
+        fullw = self->core.ruler_area.w;
+        fullh = self->core.ruler_area.h;
+    }
+//    printf("fullw=%d, fullh=%d\n", fullw, fullh);
+    generic_layer_init(GENERIC_LAYER(self), fullw, fullh);
+
+    bool rv = ruler_core_set_ticks(
+        &(self->core), base_unit, base_unit_px, base_unit_size,
+        base_unit_labeled, nmultiples, multiples
+    );
+    if(!rv){
+        printf("%s: FATAL: nmultiples(%d) must be <= 4. Change compile-time const in generic-ruler.h and rebuild\n", __FUNCTION__, nmultiples);
+        exit(EXIT_FAILURE);
+    }
+
+    self->core.spine_coord = ruler_core_get_spine_coord(&(self->core), orientation, spine_location);
+
+    ruler_core_set_anchor(&(self->core), GENERIC_STRIP(self), anchor);
+
+    return self;
+}
+
+/**
  * @brief Release resources held by @p self.
  *
  * @param self a GenericRuler

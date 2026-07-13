@@ -271,10 +271,33 @@ void SDLExt_RectAlign(SDL_Rect *self, SDL_Rect *reference, uint8_t alignment)
     }
 }
 
-
 void SDLExt_RectDump(SDL_Rect *self)
 {
     printf("SDL_Rect(%p): x:%d, y:%d, w:%d, h:%d\n",self,self->x,self->y,self->w,self->h);
+}
+
+Uint32 SDLExt_InterpolateColor(const SDL_PixelFormat *format, Uint32 from, Uint32 to, float progress)
+{
+    Uint8 fr,fg,fb;
+    Uint8 tr,tg,tb;
+    Uint8 rv_r, rv_g, rv_b;
+
+    SDL_GetRGB(from, format, &fr, &fg, &fb);
+    SDL_GetRGB(to, format, &tr, &tg, &tb);
+//	printf("Interpolate between (%d,%d,%d) and (%d,%d,%d), progress=%0.2f percent\n",fr,fg,fb,tr,tg,tb, progress*100);
+
+#if 1
+    return SDLExt_ColorGradient(format, (SDL_Color){fr,fg,fb}, (SDL_Color){tr,tg,tb}, progress);
+    rv_r = fr + round((tr-fr)*progress);
+    rv_g = fg + round((tg-fg)*progress);
+    rv_b = fb + round((tb-fb)*progress);
+#elif 0
+    rv_r = round((1.0-progress) * fr + progress * tr + 0.5);
+    rv_g = round((1.0-progress) * fg + progress * tg + 0.5);
+    rv_b = round((1.0-progress) * fb + progress * tb + 0.5);
+#endif
+
+    return SDL_MapRGB(format, rv_r, rv_g, rv_b);
 }
 
 /**

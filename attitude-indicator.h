@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2021 Samuel Cuella <samuel.cuella@gmail.com>
+ * SPDX-FileCopyrightText: 2021-2026 Samuel Cuella <samuel.cuella@gmail.com>
  *
  * This file is part of SoFIS - an open source EFIS
  *
@@ -7,17 +7,24 @@
  */
 #ifndef ATTITUDE_INDICATOR_H
 #define ATTITUDE_INDICATOR_H
+#include <stdint.h>
 
 #include "base-gauge.h"
 #include "generic-layer.h"
+#include "attitude-indicator-atlas.h"
+#include "pitch-ruler.h"
 #include "roll-slip-gauge.h"
-#include <stdint.h>
 
-#define MARKER_LEFT 0
-#define MARKER_RIGHT 1
-#define MARKER_CENTER 2
-#define ROLL_SLIP 3
-#define LOCATION_MAX 5
+/* Empirical value from an observation of about 15 used */
+#define MAX_ATLAS_PATCHES 20
+
+typedef enum{
+    MarkerLeft,
+    MarkerRight,
+    MarkerCenter,
+    RollSlip,
+    NMarkers
+}ElementType;
 
 typedef enum{
     AI_ROLL_ANIMATION,
@@ -31,68 +38,65 @@ typedef enum{
 }AttitudeIndicatorDisplayMode;
 
 typedef struct{
-    SDL_Point rcenter;
-    SDL_Rect dst_clip;
-    SDL_Rect win;
-#if !USE_SDL_GPU
-    SDL_Surface *rbuffer; /*rotation buffer*/
-#endif
+    SDL_Rect src; /*src area in the atlas texture, in atlas coordinates*/
+    SDL_Point pivot; /*rotation center in src(atlas) coordinates*/
+}AttitudeIndicatorAtlasPatch;
+
+typedef struct{
+    SDL_Point ball_pivot;
+    SDL_Point ruler_pivot;
+    SDL_Rect ruler_rect;
 #if ENABLE_3D
-    SDL_Rect phh_drect;
-    SDL_Point phh_rcenter;
+    AttitudeIndicatorAtlasPatch atlas_patches[MAX_ATLAS_PATCHES];
+    int npatches;
 #endif
 }AttitudeIndicatorState;
 
 typedef struct{
     BaseGauge super;
-	SDL_Point common_center;
-    uint32_t diagonal;
+    SDL_Point optical_center;
+    float obliqueness_2d;
 
-    float roll; /*pitch?*/
+    float roll;
     float pitch;
     float heading;
 
-	RollSlipGauge *rollslip;
-
-	int size; /*number of 10s markings*/
     AttitudeIndicatorDisplayMode mode;
 
-    SDL_Rect ball_window; /*Visible portion*/
-    SDL_Rect ball_all; /*Visible portion plus extended area*/
-	int ball_horizon;
+    GenericLayer markers[3]; //left, right, center
+    SDL_Rect locations[NMarkers];
+
+    SDL_Rect pitch_window;
+    PitchRuler pitch_ruler;
+
+    GenericLayer ball;
     SDL_Point ball_center;
 
-	SDL_Point ruler_center;
-	int ruler_middle;
-	int ruler_middlex;
+#if ENABLE_3D
+    float focal_x;
+    float focal_y;
 
-    GenericLayer markers[3]; //left, right, center
-	SDL_Rect locations[LOCATION_MAX];
-#if !USE_SDL_GPU
-	SDL_Renderer *renderer;
-	SDL_Texture *ball_texture;
+    float center_x;
+    float center_y;
+
+    float horizon_y;
+
+    AttitudeIndicatorAtlas atlas;
 #endif
-
-    GenericLayer etched_ball;
-#if USE_SDL_GPU && ENABLE_3D
-    SDL_Surface *horizon_src;
-    SDL_Surface *pitch_ruler; /*pitch ruler*/
-
-    GenericLayer phh_overlay; /*pitch/horizon/heading*/
-    bool phh_inited;
-#endif
+	RollSlipGauge *rollslip;
 
     AttitudeIndicatorState state;
 }AttitudeIndicator;
 
 
-AttitudeIndicator *attitude_indicator_new(int width, int height);
-AttitudeIndicator *attitude_indicator_init(AttitudeIndicator *self, int width, int height);
+AttitudeIndicator *attitude_indicator_new(int width, int height, float obliqueness);
+AttitudeIndicator *attitude_indicator_init(AttitudeIndicator *self, int width, int height, float obliqueness);
+
+bool attitude_indicator_set_projection_matrix(AttitudeIndicator *self, double matrix[4][4]);
+bool attitude_indicator_set_mode(AttitudeIndicator *self, AttitudeIndicatorDisplayMode mode);
 
 bool attitude_indicator_set_roll(AttitudeIndicator *self, float value, bool animated);
 bool attitude_indicator_set_pitch(AttitudeIndicator *self, float value, bool animated);
 bool attitude_indicator_set_heading(AttitudeIndicator *self, float value);
-
-AttitudeIndicator *attitude_indicator_init(AttitudeIndicator *self, int width, int height);
 
 #endif /* ATTITUDE_INDICATOR_H */

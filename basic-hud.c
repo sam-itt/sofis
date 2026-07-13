@@ -51,7 +51,7 @@ BasicHud *basic_hud_init(BasicHud *self)
         480
     );
 
-    self->attitude = attitude_indicator_new(640, 480);
+    self->attitude = attitude_indicator_new(640, 480, -0.25f);
     base_gauge_add_child(BASE_GAUGE(self),
         BASE_GAUGE(self->attitude),
         0, 0

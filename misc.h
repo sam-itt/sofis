@@ -57,12 +57,37 @@ void SDLExt_RectCenter(SDL_Rect *self, SDL_Rect *reference);
 void SDLExt_RectAlign(SDL_Rect *self, SDL_Rect *reference, uint8_t alignment);
 void SDLExt_RectDump(SDL_Rect *self);
 
+static inline Uint32 SDLExt_ColorGradient(const SDL_PixelFormat *format, SDL_Color from, SDL_Color to, float progress)
+{
+    return SDL_MapRGB(format,
+        from.r + round((to.r - from.r) * progress),
+        from.g + round((to.g - from.g) * progress),
+        from.b + round((to.b - from.b) * progress)
+    );
+}
+Uint32 SDLExt_InterpolateColor(const SDL_PixelFormat *format, Uint32 from, Uint32 to, float progress);
+
 int charcmp(const void *a, const void *b);
 
 #define SDLExt_RectLastX(rect) ((rect)->x + (rect)->w - 1)
 #define SDLExt_RectLastY(rect) ((rect)->y + (rect)->h - 1)
 #define SDLExt_RectMidY(rect) ((rect)->y + roundf(((rect)->h-1)/2.0f))
 #define SDLExt_RectMidX(rect) ((rect)->x + roundf(((rect)->w-1)/2.0f))
+
+/**
+ * @brief Returns the progress of value between the range [start, end]
+ * as a value between 0.0 and 1.0.
+ * If value is outside the range, the result will be < 0 or > 1.
+ *
+ * @param value The value to check
+ * @param start The start of the range
+ * @param end The end of the range
+ * @return float The progress of value vs the range [start, end]
+ */
+static inline float range_progressf(float value, float start, float end)
+{
+	return (value - start)/(end - start);
+}
 
 static inline int clamp(int x, int low, int high)
 {
@@ -88,7 +113,6 @@ static inline int nearest_oddf(float value)
 {
     return floorf(value * 0.5f) * 2 + 1;
 }
-
 
 static inline int max_int(int a, int b)
 {

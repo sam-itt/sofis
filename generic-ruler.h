@@ -146,6 +146,18 @@ GenericRuler *generic_ruler_init(GenericRuler *self,
                                   uint8_t nmultiples, RulerUnitMultiple *multiples,
                                   Anchor anchor);
 
+GenericRuler *generic_ruler_init_for_markings(GenericRuler *self,
+                                              int width, int height,
+                                              RulerOrientation orientation,
+                                              RulerDirection direction,
+                                              Location spine_location,
+                                              float base_unit, uint16_t base_unit_px,
+                                              uint8_t base_unit_size, bool base_unit_labeled,
+                                              uint8_t nmultiples, RulerUnitMultiple *multiples,
+                                              Anchor anchor, PCF_Font *markings_font, Location markings_location,
+                                              int text_margin, int8_t markings_precision);
+
+
 bool generic_ruler_get_size_request(GenericRuler *self, int8_t precision,
                                     PCF_Font *font, Location markings_location,
                                     int text_margin, int *w, int *h);

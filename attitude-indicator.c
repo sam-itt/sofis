@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2021 Samuel Cuella <samuel.cuella@gmail.com>
+ * SPDX-FileCopyrightText: 2021-2026 Samuel Cuella <samuel.cuella@gmail.com>
  *
  * This file is part of SoFIS - an open source EFIS
  *
@@ -7,23 +7,36 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <assert.h>
+#include <math.h>
 
 #include <SDL2/SDL.h>
-#include <SDL2/SDL_image.h>
-
-#include "SDL_pcf.h"
 
 #include "attitude-indicator.h"
+#include "attitude-indicator-atlas.h"
 #include "base-animation.h"
 #include "base-gauge.h"
 #include "generic-layer.h"
+#include "generic-ruler.h"
+#include "geo-location.h"
 #include "misc.h"
 #include "resource-manager.h"
 #include "roll-slip-gauge.h"
 #include "sdl-colors.h"
-#include "res-dirs.h"
+#include "view.h"
 
-#define sign(x) (((x) > 0) - ((x) < 0))
+#define PITCH_MAX 60 /* max positive and negative extent e.g. from -60 (down) to +60 (up) */
+#define PITCH_LOCK 10 /* the gauge will enforce a virtual stop PITCH_LOCK degrees worth of pixels past the max */
+#define HZ_PITCH_STEP 30 /* in 3d mode, the horizon can have ticks each HZ_PITCH_STEP degrees */
+
+/* Size of the static array that holds the ticks during rendering .
+ * A camera aperture of about 75 degrees would show about 8 ticks for a pitch of
+ * 10. 16 gives enough headroom. If too low we'll just need to change it here.
+ */
+#define MAX_HZ_TICKS 16
+
+#define DEBUG_EMPIRICAL_CONSTANTS 0  /* shows usage count to help adjusting the defines*/
 
 static void attitude_indicator_render(AttitudeIndicator *self, Uint32 dt, RenderContext *ctx);
 static void attitude_indicator_update_state(AttitudeIndicator *self, Uint32 dt);
@@ -34,109 +47,126 @@ static BaseGaugeOps attitude_indicator_ops = {
    .dispose = (DisposeFunc)attitude_indicator_dispose
 };
 
-static SDL_Surface *attitude_indicator_get_etched_ball(AttitudeIndicator *self);
-static SDL_Surface *attitude_indicator_draw_ruler(AttitudeIndicator *self, int size, int ppm, PCF_Font *font, SDL_Color *col);
 
-AttitudeIndicator *attitude_indicator_new(int width, int height)
+static void attitude_indicator_draw_center_marker(AttitudeIndicator *self);
+static void attitude_indicator_draw_side_marker(AttitudeIndicator *self, ElementType type);
+static void attitude_indicator_draw_ball(AttitudeIndicator *self);
+
+/**
+ * @brief Create a new AttitudeIndicator.
+ *
+ * The returned AttitudeIndicator must be freed by the calling code through
+ * base_gauge_free().
+ *
+ * @return A pointer to the newly created AttitudeIndicator, or NULL
+ * on failure.
+ *
+ * @see attitude_indicator_init for params
+ */
+AttitudeIndicator *attitude_indicator_new(int width, int height, float obliqueness)
 {
 
     AttitudeIndicator *self;
     self = calloc(1, sizeof(AttitudeIndicator));
     if(self){
-        if(!attitude_indicator_init(self, width, height)){
+        if(!attitude_indicator_init(self, width, height, obliqueness)){
             return base_gauge_free(BASE_GAUGE(self));
         }
     }
     return self;
 }
 
-
-AttitudeIndicator *attitude_indicator_init(AttitudeIndicator *self, int width, int height)
+/**
+ * @brief Initialize an AttitudeIndicator.
+ *
+ * The @p obliqueness is in NDC units to use the same value from the OpenGL
+ * TerrainViewer. That value is the offset from the (0,0) NDC center. A value
+ * of -0.25 means that the optical center will be moved upwards by .25 NDC
+ * units, which would land at roughly 37.5% of the gauge height.
+ *
+ * @note width and height different from the screen resolution is untested.
+ *
+ * @param width The width of the gauge in pixels.
+ * @param height The height of the gauge in pixels.
+ * @param obliqueness The vertical offset of the optical center in NDC units.
+ * @return @p self on success, NULL on failure.
+ */
+AttitudeIndicator *attitude_indicator_init(AttitudeIndicator *self, int width, int height, float obliqueness)
 {
     base_gauge_init(BASE_GAUGE(self), &attitude_indicator_ops, width, height);
 
-	self->common_center.x = round((base_gauge_w(BASE_GAUGE(self)))/2.0);
-#if 1
-	self->common_center.y = round(base_gauge_h(BASE_GAUGE(self))*0.4);
-#else
-	self->common_center.y = round(base_gauge_h(BASE_GAUGE(self))/2.0);
-#endif
-	self->size = 2; /*In tens of degrees, here 20deg (+/-)*/
+    /* obliqueness is in NDC units as we are going to keep the same value consistant with the OpenGL
+     * terrain renderer. In NDC 0,0 is the center and -1,-1 is top left. Thus we move that to
+     * 0..2 range and then scale to the height of the gauge.
+     */
+	self->optical_center.x = round((base_gauge_w(BASE_GAUGE(self)))/2.0);
+    self->optical_center.y = roundf(((0 + obliqueness)+1.0)*0.5f * height);
 
-    /*TODO: Failure*/
-    generic_layer_init_from_file(&self->markers[MARKER_LEFT], IMG_DIR"/left-marker.png");
-    generic_layer_init_from_file(&self->markers[MARKER_RIGHT], IMG_DIR"/right-marker.png");
-    generic_layer_init_from_file(&self->markers[MARKER_CENTER], IMG_DIR"/center-marker.png");
+    self->obliqueness_2d = obliqueness;
+
+    self->pitch_window.w = nearest_oddf(0.25f * width);
+    self->pitch_window.h = nearest_oddf(0.33f * height);
+    self->pitch_window.x = self->optical_center.x - (self->pitch_window.w / 2);
+    self->pitch_window.y = self->optical_center.y - (0.57f*self->pitch_window.h);
+
+    /*TODO: handle failure*/
+    attitude_indicator_draw_side_marker(self, MarkerLeft);
+    attitude_indicator_draw_side_marker(self, MarkerRight);
+    attitude_indicator_draw_center_marker(self);
     for(int i = 0; i < 3; i++)
         generic_layer_build_texture(&self->markers[i]);
 
 	self->rollslip = roll_slip_gauge_new();
 
-	self->locations[MARKER_LEFT] = (SDL_Rect){
+	int arrow_spacing = (0.31f * base_gauge_w(BASE_GAUGE(self)))/2;
+	self->locations[MarkerLeft] = (SDL_Rect){
 	/*The left marker has its arrow pointing right and the arrow X is at marker->w-1*/
-		self->common_center.x - 78 - (generic_layer_w(&self->markers[0])-1),
-		self->common_center.y - round(generic_layer_h(&self->markers[0])/2.0) /*+1*/,
-		generic_layer_w(&self->markers[MARKER_LEFT]), generic_layer_h(&self->markers[MARKER_LEFT])
+		self->optical_center.x - arrow_spacing - (generic_layer_w(&self->markers[0])-1),
+		self->optical_center.y - generic_layer_h(&self->markers[0])/2,
+		generic_layer_w(&self->markers[MarkerLeft]), generic_layer_h(&self->markers[MarkerLeft])
 	};
-	self->locations[MARKER_RIGHT] = (SDL_Rect){
-		self->common_center.x + 78,
-		self->locations[MARKER_LEFT].y,
-		generic_layer_w(&self->markers[MARKER_RIGHT]), generic_layer_h(&self->markers[MARKER_RIGHT])
+	self->locations[MarkerRight] = (SDL_Rect){
+		self->optical_center.x + arrow_spacing,
+		self->locations[MarkerLeft].y,
+		generic_layer_w(&self->markers[MarkerRight]), generic_layer_h(&self->markers[MarkerRight])
 	};
-	self->locations[MARKER_CENTER] = (SDL_Rect){
-		self->common_center.x - round((generic_layer_w(&self->markers[2])-1)/2.0),
-		self->common_center.y /*+ 1*/,
-		generic_layer_w(&self->markers[MARKER_CENTER]), generic_layer_h(&self->markers[MARKER_CENTER])
+	self->locations[MarkerCenter] = (SDL_Rect){
+		self->optical_center.x - roundf((generic_layer_w(&self->markers[MarkerCenter])-1)/2.0f),
+		self->optical_center.y,
+		generic_layer_w(&self->markers[MarkerCenter]), generic_layer_h(&self->markers[MarkerCenter])
 	};
 
-	self->locations[ROLL_SLIP] = (SDL_Rect){
-		self->common_center.x - round((base_gauge_h(BASE_GAUGE(self->rollslip))-1)/2.0),
+
+	self->locations[RollSlip] = (SDL_Rect){
+		self->optical_center.x - roundf((base_gauge_h(BASE_GAUGE(self->rollslip))-1)/2.0f),
 		7,
 		0,0
 	};
     base_gauge_add_child(BASE_GAUGE(self), BASE_GAUGE(self->rollslip),
-        self->locations[ROLL_SLIP].x,
-        self->locations[ROLL_SLIP].y
+        self->locations[RollSlip].x,
+        self->locations[RollSlip].y
     );
 
-    attitude_indicator_get_etched_ball(self);
+    pitch_ruler_init(&self->pitch_ruler,
+        PITCH_MAX, roundf(height*0.018f), roundf(width*0.025f),
+        resource_manager_get_font(TERMINUS_12), SDL_WHITE
+    );
+
 #if ENABLE_3D
-    /* Verticaly 7 pixels -> 1 degree, 2.5 degrees = 17 pixels
-     * Horizontaly 8 pixels -> 1 degree.
-     * Values found using screenshots and dividing
-     * pixels by degrees. TODO: Find out how to
-     * properly compute those values
-     * */
-
-    self->pitch_ruler = attitude_indicator_draw_ruler(self,
-        self->size, 17,
-        resource_manager_get_font(TERMINUS_12),
-        &(SDL_Color){0,255,0}
-    );
-    SDL_SetSurfaceBlendMode(self->pitch_ruler, SDL_BLENDMODE_NONE);
-
-    /*TODO: Generate*/
-    self->horizon_src = IMG_Load(IMG_DIR"/horizon-grads-scaled.png");
-    if(!self->horizon_src)
-        return NULL;
-    SDL_SetSurfaceBlendMode(self->horizon_src, SDL_BLENDMODE_NONE);
-
-    self->diagonal = sqrt(
-        base_gauge_w(BASE_GAUGE(self))*base_gauge_w(BASE_GAUGE(self))
-        + base_gauge_h(BASE_GAUGE(self))*base_gauge_h(BASE_GAUGE(self))
-    );
-    generic_layer_init(&self->phh_overlay, self->diagonal, self->pitch_ruler->h);
+    self->focal_x = NAN;
+    //get optional mtx ptr and set projection matrix?
 #endif
 
-#if !USE_SDL_GPU
-	self->state.rbuffer = SDL_CreateRGBSurfaceWithFormat(0, width*2, height*2, 32, SDL_PIXELFORMAT_RGBA32);
-	self->renderer =  SDL_CreateSoftwareRenderer(self->state.rbuffer);
-    self->ball_texture = SDL_CreateTextureFromSurface(self->renderer, self->etched_ball.canvas);
-#endif
-
+    attitude_indicator_draw_ball(self);
     return self;
 }
 
+/**
+ * @brief Internal helper function to init the roll and pitch animations.
+ *
+ * @param self an AttitudeIndicator
+ * @return true on success, false on failure.
+ */
 static bool attitude_indicator_init_animations(AttitudeIndicator *self)
 {
     /* We need to pre-create animations as there can/will be two
@@ -162,27 +192,139 @@ static bool attitude_indicator_init_animations(AttitudeIndicator *self)
     return rv;
 }
 
+/**
+ * @brief Release resources held by @p self.
+ *
+ * That function is not to be called directly by the user. It's exposed through
+ * the AttitudeIndicator BaseGaugeOps struct that will be called by
+ * base_gauge_free().
+ *
+ * @param self an AttitudeIndicator
+ * @return @p self (chain-up convenience)
+ */
 static void *attitude_indicator_dispose(AttitudeIndicator *self)
 {
 	for(int i = 0; i < 3; i++){
         generic_layer_dispose(&self->markers[i]);
 	}
-#if !USE_SDL_GPU
-	if(self->state.rbuffer)
-		SDL_FreeSurface(self->state.rbuffer);
-	SDL_DestroyRenderer(self->renderer);
-#endif
-    generic_layer_dispose(&self->etched_ball);
+    pitch_ruler_dispose(&self->pitch_ruler);
+    generic_layer_dispose(&self->ball);
 #if ENABLE_3D
-    if(self->horizon_src)
-        SDL_FreeSurface(self->horizon_src);
-    if(self->pitch_ruler)
-        SDL_FreeSurface(self->pitch_ruler);
-    generic_layer_dispose(&self->phh_overlay);
+    attitude_indicator_atlas_dispose(&self->atlas);
 #endif
     return self;
 }
 
+/**
+ * @brief Set up the projection matrix that will be used to accurately render
+ * the horizon, horizon ticks and pitch ruler over the 3D terrain.
+ *
+ * The matrix should be fed from the TerrainViewer OpenGL terrain renderer.
+ *
+ * This function copies over and/or computes all the values it will need without
+ * holding a reference to @p matrix. The @p matrix pointer only needs to be
+ * alive during the call. It won't be kept or accessed later.
+ *
+ * @param self an AttitudeIndicator
+ * @param matrix The 4x4 projection matrix in column-major order from the
+ * terrain renderer.
+ *
+ * @return true on success, false on failure. Will always return false when
+ * SoFIS is built without 3D support.
+ *
+ */
+bool attitude_indicator_set_projection_matrix(AttitudeIndicator *self, double matrix[4][4])
+{
+#if ENABLE_3D
+    int width;
+    int height;
+
+    width = base_gauge_w(BASE_GAUGE(self));
+    height = base_gauge_h(BASE_GAUGE(self));
+
+    float P00 = matrix[0][0]; /*Horizontal projection scale*/
+    float P11 = matrix[1][1]; /*Vertical projection scale*/
+    float P20 = matrix[2][0]; /*Horizontal projection offset*/
+    float P21 = matrix[2][1]; /*Vertical projection offset*/
+
+    self->focal_x = width * 0.5f * P00;
+    self->focal_y = height * 0.5f * P11;
+
+    self->center_x = width * 0.5f * (1.0 - P20);
+    self->center_y = height * 0.5f * (1.0 + P21);
+
+    self->optical_center.x = roundf(self->center_x);
+    self->optical_center.y = roundf(self->center_y);
+
+
+    self->horizon_y = self->optical_center.y + self->focal_y * tanf(deg2rad(self->pitch));
+    self->horizon_y = self->optical_center.y + self->focal_y * tanf(0.0f);
+
+    float dx = fmaxf(self->optical_center.x, width - self->optical_center.x);
+    float dy = fmaxf(self->optical_center.y, height - self->optical_center.y);
+
+    int unit_width = roundf(base_gauge_w(BASE_GAUGE(self))*0.025f);
+    return attitude_indicator_atlas_init(
+        &self->atlas, TERMINUS_12,
+        roundf(2.0*hypotf(dx, dy)), HZ_PITCH_STEP,
+        base_gauge_w(BASE_GAUGE(self))*0.0070f, 4, PITCH_MAX,
+        unit_width, 4
+    ) != NULL;
+#else
+    return false;
+#endif
+}
+
+/**
+ * @brief Switche from 2D mode (classic attitude indicator) to 3D mode (horizon
+ * and pitch ruler) over the terrain drawn by the TerrainViewer.
+ *
+ * Switching to 3D mode needs both 3D support compiled-in and a projection
+ * matrix set.
+ *
+ * @p self an AttitudeIndicator
+ * @param mode The mode to switch to: AI_MODE_2D or AI_MODE_3D
+ * @return true on success, false on failure.
+ *
+ * @see attitude_indicator_set_projection_matrix
+ */
+bool attitude_indicator_set_mode(AttitudeIndicator *self, AttitudeIndicatorDisplayMode mode)
+{
+#if ENABLE_3D
+    if(mode == AI_MODE_3D && isnan(self->focal_x) )
+        return false;
+#else
+    if(mode == AI_MODE_3D)
+        return false;
+#endif
+    if(mode == AI_MODE_2D && self->mode == AI_MODE_3D){
+        self->optical_center.x = round((base_gauge_w(BASE_GAUGE(self)))/2.0);
+        self->optical_center.y = roundf(((0 + self->obliqueness_2d)+1.0)*0.5f * base_gauge_h(BASE_GAUGE(self)));
+    }else if(mode == AI_MODE_3D && self->mode == AI_MODE_2D){
+#if ENABLE_3D
+        self->optical_center.x = roundf(self->center_x);
+        self->optical_center.y = roundf(self->center_y);
+#endif
+    }
+
+    self->mode = mode;
+    BASE_GAUGE(self)->dirty = true;
+
+    return true;
+}
+
+/**
+ * @brief Set roll value, with an optional animation.
+ *
+ * @param self an AttitudeIndicator
+ * @param value The roll value in degrees. Positive is right roll,
+ * negative is left roll.
+ * @param animated Whether to animate the change or not. Ignored in 3D mode.
+ * @return true on success, false on failure.
+ *
+ * @see attitude_indicator_set_pitch
+ * @see attitude_indicator_set_heading
+ */
 bool attitude_indicator_set_roll(AttitudeIndicator *self, float value, bool animated)
 {
     BaseAnimation *animation;
@@ -207,17 +349,31 @@ fallback:
     return true;
  }
 
+/**
+ * @brief Set pitch value, with an optional animation.
+ *
+ * @param self an AttitudeIndicator
+ * @param value The pitch value in degrees. Positive is nose up, negative is
+ * nose down.
+ * @param animated Whether to animate the change or not. Ignored in 3D mode.
+ * @return true on success, false on failure.
+ *
+ * @see attitude_indicator_set_roll
+ * @see attitude_indicator_set_heading
+ */
 bool attitude_indicator_set_pitch(AttitudeIndicator *self, float value, bool animated)
 {
     BaseAnimation *animation;
     bool rv;
 
-	value = (value > self->size*10) ? self->size*10 + 5 : value;
-	value = (value < self->size*-10) ? self->size*-10 - 5: value;
+    int size = self->pitch_ruler.size;
+    int lock = self->mode == AI_MODE_2D ? PITCH_LOCK : PITCH_LOCK/2;
+	value = (value > size) ? size + lock : value;
+	value = (value < size*-1) ? size*-1 - lock : value;
 
     animated = (self->mode == AI_MODE_3D) ? false : animated;
+    animated = false;
 
-//    printf("%s %p value: %f\n",__FUNCTION__, self, value);
     if(animated){
         if(BASE_GAUGE(self)->nanimations == 0){
             rv = attitude_indicator_init_animations(self);
@@ -236,6 +392,19 @@ fallback:
     return true;
 }
 
+/**
+ * @brief Set heading value
+ *
+ *  This value will be used by the 3D mode to draw the horizon ticks. It has no
+ *  effect in 2D mode.
+ *
+ * @param self an AttitudeIndicator
+ * @param value The heading value in degrees.
+ * @return true on success, false on failure.
+ *
+ * @see attitude_indicator_set_roll
+ * @see attitude_indicator_set_pitch
+ */
 bool attitude_indicator_set_heading(AttitudeIndicator *self, float value)
 {
     bool rv;
@@ -248,102 +417,301 @@ bool attitude_indicator_set_heading(AttitudeIndicator *self, float value)
     return true;
 }
 
-
-Uint32 interpolate_color_p(const SDL_PixelFormat *format, Uint32 from, Uint32 to, float progress)
+/**
+ * @brief Internal help function that computes the y increment in pixels for a
+ * given pitch value.
+ *
+ * The increment is relative to the position where the ball horizon is aligned
+ * with the view "rubis", i.e. the optical center of the gauge.
+ *
+ * @param self an AttitudeIndicator
+ * @param value The degrees pitch value to compute the increment for.
+ * @return The increment in pixels. Positive values mean the horizon is below
+ * the optical center, negative values mean the horizon is above the optical
+ * center.
+ */
+static int attitude_indicator_resolve_increment(AttitudeIndicator *self, float value)
 {
-    Uint8 fr,fg,fb;
-    Uint8 tr,tg,tb;
-    Uint8 rv_r, rv_g, rv_b;
+    return generic_ruler_get_pixel_increment_for(GENERIC_RULER(&self->pitch_ruler), value)
+           - generic_ruler_get_pixel_increment_for(GENERIC_RULER(&self->pitch_ruler), 0);
+}
 
-    SDL_GetRGB(from, format, &fr, &fg, &fb);
-    SDL_GetRGB(to, format, &tr, &tg, &tb);
-//	printf("Interpolate between (%d,%d,%d) and (%d,%d,%d), progress=%0.2f percent\n",fr,fg,fb,tr,tg,tb, progress*100);
+/**
+ * @brief Internal helper function that implements BaseGaugeOps.update_state for
+ * the 2D mode.
+ *
+ * Helps splitting off the code between 2D/3D modes.
+ *
+ * @param self an AttitudeIndicator
+ * @param dt The time delta since last frame.
+ *
+ * @see attitude_indicator_update_state
+ * @see base_gauge_update_state
+ */
+static void attitude_indicator_update_state_2d(AttitudeIndicator *self, Uint32 dt)
+{
+    SDL_Surface *ruler;
+    SDL_Rect ruler_src;
+    int y_offset;
 
-#if 1
-    rv_r = fr + round((tr-fr)*progress);
-    rv_g = fg + round((tg-fg)*progress);
-    rv_b = fb + round((tb-fb)*progress);
-#elif 0
-    rv_r = round((1.0-progress) * fr + progress * tr + 0.5);
-    rv_g = round((1.0-progress) * fg + progress * tg + 0.5);
-    rv_b = round((1.0-progress) * fb + progress * tb + 0.5);
+    ruler = GENERIC_LAYER(&self->pitch_ruler)->canvas;
+    y_offset = attitude_indicator_resolve_increment(self, self->pitch);
+
+    int barrier = base_gauge_h(BASE_GAUGE(self))*0.02f;
+    int max_offset = self->optical_center.y - barrier;
+    int min_offset = base_gauge_h(BASE_GAUGE(self)) - self->optical_center.y + barrier;
+    min_offset *= -1;
+
+    int local_zero_y;
+
+    int horizon2d_y = self->optical_center.y + (y_offset*-1); /*optical_center.y is also the y coordinate of the horizon at 0 deg pitch*/
+    int ascent = horizon2d_y - self->pitch_window.y;
+
+    pitch_ruler_get_window(&self->pitch_ruler, ascent, self->pitch_window.h, &self->state.ruler_rect, &local_zero_y);
+
+    self->state.ruler_pivot = (SDL_Point){
+        .x = GENERIC_RULER(&self->pitch_ruler)->core.spine_coord,
+        .y = local_zero_y + y_offset
+    };
+
+    self->state.ball_pivot = (SDL_Point){
+        .x = self->ball_center.x,
+        .y = self->ball_center.y + clamp(y_offset, min_offset, max_offset)
+    };
+}
+
+/**
+ * @brief Internal helper function that implements BaseGaugeOps.update_state for
+ * the 3D mode.
+ *
+ * Helps splitting off the code between 2D/3D modes.
+ *
+ * @param self an AttitudeIndicator
+ * @param dt The time delta since last frame.
+ *
+ * @see attitude_indicator_update_state
+ * @see base_gauge_update_state
+ */
+static void attitude_indicator_update_state_3d(AttitudeIndicator *self, Uint32 dt)
+{
+#if ENABLE_3D
+    float horizon_y;
+    int width;
+    int height;
+
+    width = base_gauge_w(BASE_GAUGE(self));
+    height = base_gauge_h(BASE_GAUGE(self));
+
+
+    horizon_y = self->optical_center.y + self->focal_y * tanf(deg2rad(self->pitch));
+
+    self->state.npatches = 0;
+
+    int tick_y, tick_x;
+
+    /*first patch will be the horizon line*/
+    attitude_indicator_atlas_get_horizon_line(&self->atlas, &self->state.atlas_patches[self->state.npatches].src, &tick_y);
+
+    self->state.atlas_patches[self->state.npatches].pivot = (SDL_Point){
+        .x = generic_layer_w(&self->atlas.atlas) * 0.5f,
+        .y = self->optical_center.y - (horizon_y + tick_y)
+    };
+    self->state.npatches++;
+
+    /*then horizon tick marks*/
+    int heading_x = width * 0.5f;
+
+    float first_bearing = deg2rad(self->heading) - atanf(heading_x * cosf(deg2rad(self->pitch)) / self->focal_x);
+    float last_bearing = deg2rad(self->heading) + atanf(heading_x * cosf(deg2rad(self->pitch)) / self->focal_x);
+
+    /*we need to round upwards for both negative and positive values*/
+    /*TODO try integer div that would allow partial label drawing*/
+    int first_mark = ceilf(rad2deg(first_bearing)/(HZ_PITCH_STEP*1.0f)) * HZ_PITCH_STEP;
+    int last_mark = ceilf(rad2deg(last_bearing)/(HZ_PITCH_STEP*1.0f)) * HZ_PITCH_STEP;
+    int ticks_x[MAX_HZ_TICKS]; //TODO: Explain why 16
+    int angles[MAX_HZ_TICKS];
+    int n_ticks = 0;
+
+    for(int heading = first_mark - HZ_PITCH_STEP; heading <= last_mark; heading += HZ_PITCH_STEP, n_ticks++){
+        float angle = deg2rad(heading - self->heading);
+        int tick_offset = self->focal_x * tanf(angle) / cosf(deg2rad(self->pitch));
+        int tick_x = heading_x + tick_offset;
+        ticks_x[n_ticks] = tick_x;
+        angles[n_ticks] = (heading + 360) % 360;
+
+        attitude_indicator_atlas_get_horizon_tick(&self->atlas, angles[n_ticks], &self->state.atlas_patches[self->state.npatches].src, &tick_x);
+        self->state.atlas_patches[self->state.npatches].pivot = (SDL_Point){
+            .x = self->optical_center.x
+                 - (ticks_x[n_ticks] - tick_x),
+            .y = self->optical_center.y
+                 - (horizon_y - self->state.atlas_patches[self->state.npatches].src.h)
+
+        };
+
+        self->state.npatches++;
+        assert(self->state.npatches < MAX_ATLAS_PATCHES);
+    }
+#if DEBUG_EMPIRICAL_CONSTANTS
+    printf("%s: n_ticks: %d\n", __FUNCTION__, n_ticks);
+    printf("Intermediate npatches: %d vs max: %d\n", self->state.npatches, MAX_ATLAS_PATCHES);
 #endif
+    /*last, pitch ruler*/
+    int bottom_limit = SDLExt_RectLastY(&self->pitch_window) + self->atlas.first_pitch_tick.h * 0.5f;
+    int top_limit = self->pitch_window.y - self->atlas.first_pitch_tick.h * 0.5f;
+    for(float angle = -PITCH_MAX; angle <= PITCH_MAX; angle += 2.5){
+        int marking_y = round(self->optical_center.y - self->focal_y * tanf(deg2rad(angle - self->pitch)));
+        if(marking_y > bottom_limit || marking_y < top_limit){
+            continue;
+        }
+        attitude_indicator_atlas_get_pitch_tick(&self->atlas, angle, &self->state.atlas_patches[self->state.npatches].src, &tick_y, &tick_x);
 
-    return SDL_MapRGB(format, rv_r, rv_g, rv_b);
+
+        int marking_x = self->optical_center.x - tick_x;
+        self->state.atlas_patches[self->state.npatches].pivot = (SDL_Point){
+            .x = self->optical_center.x - marking_x,
+            .y = self->optical_center.y - (marking_y - tick_y)
+        };
+
+        self->state.npatches++;
+    }
+#if DEBUG_EMPIRICAL_CONSTANTS
+    printf("Final npatches: %d vs max: %d\n", self->state.npatches, MAX_ATLAS_PATCHES);
+#endif
+#endif //ENABLE_3D
 }
 
-float range_progress(float value, float start, float end)
+/**
+ * @brief Implement BaseGaugeOps.update_state. This function is not supposed to
+ * be called directly by client code. It will be called automatically by the
+ * BaseGauge infrastructure.
+ *
+ * @param self an AttitudeIndicator
+ * @param dt The time delta since last frame.
+ *
+ * @see attitude_indicator_update_state_2d
+ * @see attitude_indicator_update_state_3d
+ * @see base_gauge_update_state
+ */
+static void attitude_indicator_update_state(AttitudeIndicator *self, Uint32 dt)
 {
-	float rv;
-	float _v, _s, _e;
-	_v = value - start;
-	_e = end - start;
+    BaseAnimation *animation;
 
-	rv = _v/_e;
+    if(BASE_GAUGE(self)->nanimations > 0){
+        animation = BASE_GAUGE(self)->animations[0];
+        if(!animation->finished){
+            BASE_GAUGE(self->rollslip)->dirty = true;
+        }
+    }
 
-//    printf("Progress=%0.2f value=%0.2f start=%0.2f, end=%0.2f\n",rv, value, start, end);
-	return rv;
+    return self->mode == AI_MODE_2D
+           ? attitude_indicator_update_state_2d(self, dt)
+           : attitude_indicator_update_state_3d(self, dt);
 }
 
-SDL_Surface *attitude_indicator_draw_ball(AttitudeIndicator *self)
+/**
+ * @brief Implement BaseGaugeOps.render. This function is not supposed to be
+ * called directly by client code. It will be called automatically by the
+ * BaseGauge infrastructure.
+ *
+ * @param self an AttitudeIndicator
+ * @param dt The time delta since last frame.
+ * @param ctx The RenderContext to use for rendering.
+ *
+ * @see base_gauge_render
+ */
+static void attitude_indicator_render(AttitudeIndicator *self, Uint32 dt, RenderContext *ctx)
+{
+    if(self->mode == AI_MODE_2D){
+        base_gauge_blit_rotated_layer(BASE_GAUGE(self), ctx,
+            &self->ball, NULL,
+            -self->roll, &self->state.ball_pivot,
+            &self->optical_center, DST_TYPE_B
+        );
+
+        base_gauge_blit_rotated_layer(BASE_GAUGE(self), ctx,
+            GENERIC_LAYER(&self->pitch_ruler), &self->state.ruler_rect,
+            -self->roll, &self->state.ruler_pivot,
+            &self->optical_center, DST_TYPE_B
+        );
+
+    }else{
+#if ENABLE_3D
+        for(int i = 0; i < self->state.npatches; i++){
+            SDL_Rect *src = &self->state.atlas_patches[i].src;
+            SDL_Point *pivot = &self->state.atlas_patches[i].pivot;
+            base_gauge_blit_rotated_layer(BASE_GAUGE(self), ctx,
+                &self->atlas.atlas, src,
+                -self->roll, pivot,
+                &self->optical_center, DST_TYPE_B
+            );
+        }
+#endif //ENABLE_3D
+    }
+    base_gauge_blit_layer(BASE_GAUGE(self), ctx, &self->markers[MarkerLeft], NULL, &self->locations[MarkerLeft]);
+    base_gauge_blit_layer(BASE_GAUGE(self), ctx, &self->markers[MarkerRight], NULL, &self->locations[MarkerRight]);
+    base_gauge_blit_layer(BASE_GAUGE(self), ctx, &self->markers[MarkerCenter], NULL, &self->locations[MarkerCenter]);
+}
+
+/**
+ * @brief Internal helper function that does the drawing of the horizon ball.
+ *
+ * @param self an AttitudeIndicator
+ */
+static void attitude_indicator_draw_ball(AttitudeIndicator *self)
 {
     Uint32 *pixels;
     SDL_Surface *surface;
-    int x, y, limit;
+    int x, y;
     Uint32 white;
     Uint32 sky,sky_down;
     Uint32 earth;
+    int pitch_extent;
 
-    self->ball_window = (SDL_Rect){
-        .x = 0, .y = 0,
-        .w = base_gauge_w(BASE_GAUGE(self)),
-        .h = base_gauge_h(BASE_GAUGE(self))
-    };
+    float dx = base_gauge_w(BASE_GAUGE(self)) - self->optical_center.x;
+    float dy = base_gauge_h(BASE_GAUGE(self)) - self->optical_center.y;
 
-    self->ball_all = (SDL_Rect){
-        .x = 0, .y = 0,
-        .w = self->ball_window.w*2,
-        .h = self->ball_window.h*2
-    };
+    int ball_width = 2.0*hypotf(dx, dy);
+    /* Total travel of the pitch ruler in a given direction (up or down)
+     * plus a pixel allocation to account for the "lock" position, PITCH_LOCK
+     * degrees past the maximum range.
+     */
+    pitch_extent = generic_layer_h(GENERIC_LAYER(&self->pitch_ruler))/2 +
+                 -1 * attitude_indicator_resolve_increment(self, PITCH_LOCK);
+    /* That space will be visble when rotating from the max pitch value.
+     * We add pixels to match the radius of a circle self->optical_centered on the optical
+     * self->optical_center having the ball width as radius.
+     */
+    pitch_extent += ball_width/2 - self->optical_center.y;
 
-    surface = SDL_CreateRGBSurfaceWithFormat(0, self->ball_all.w, self->ball_all.h, 32, SDL_PIXELFORMAT_RGBA32);
+    int ball_height = base_gauge_h(BASE_GAUGE(self)) + 2*pitch_extent;
+
+    generic_layer_init(&self->ball, ball_width, ball_height);
+
+    surface = self->ball.canvas;
     SDL_LockSurface(surface);
     pixels = surface->pixels;
 
     white = SDL_UWHITE(surface);
-//    earth = SDL_MapRGB(surface->format, 0x46, 0x2b, 0x0c);
-//    earth = SDL_MapRGB(surface->format, 0x45, 0x2a, 0x06);
-//    earth = SDL_MapRGB(surface->format, 0x44, 0x28, 0x07);
-//    earth = SDL_MapRGB(surface->format, 0x3f, 0x28, 0x0a);
     earth = SDL_MapRGB(surface->format, 0x58, 0x34, 0x0a);
-//    sky = SDL_MapRGB(surface->format, 0x13, 0x51, 0xd3);
     sky = SDL_MapRGB(surface->format, 0x00, 0x50, 0xff);
     sky_down = SDL_MapRGB(surface->format, 0x52, 0x6c, 0xd0);
 
+    self->ball_center.y = self->optical_center.y + pitch_extent;
+    self->ball_center.x = roundf(ball_width * 0.5f);
 
-
-    //limit = round(surface->h*0.4); /*40/60 split between sky and earth*/
-    SDLExt_RectCenter(&self->ball_window, &self->ball_all); /*window x,y coordinates are now relative to "all" x,y*/
-    limit = self->ball_window.y + round(self->ball_window.h*0.4); /*40/60 split between sky and earth*/
-
-	self->ball_horizon = limit; /*self->ball_horizon is in "all" units*/
-    self->ball_center.y = limit; /*TODO: Merge these two center.y and limit*/
-    self->ball_center.x = round(self->ball_all.w/2.0)-1;
-
-	int first_gradient = round(limit * 0.25); /*First gradiant from the centerline to 25% up*/
-	int first_gradiant_stop = limit - first_gradient;
+	int first_gradient = round(self->ball_center.y * 0.25); /*First gradiant from the centerline to 25% up*/
+	int first_gradiant_stop = self->ball_center.y - first_gradient;
 	Uint32 color;
 
     /*Draw the sky*/
-    for(y = limit; y >= 0; y--){
+    for(y = self->ball_center.y; y >= 0; y--){
 		if(y  > first_gradiant_stop){
 			float progress;
-			progress = range_progress(y, limit, first_gradiant_stop);
+			progress = range_progressf(y, self->ball_center.y, first_gradiant_stop);
 
-			color = interpolate_color_p(surface->format, sky_down, sky, progress );
+			color = SDLExt_InterpolateColor(surface->format, sky_down, sky, progress);
 		}else{
 			color = sky;
-//			exit(0);
 		}
         for(int x = 0; x < surface->w; x++){
 	        pixels[y * surface->w + x] = color;
@@ -351,7 +719,7 @@ SDL_Surface *attitude_indicator_draw_ball(AttitudeIndicator *self)
     }
 
     /*Draw a white center line*/
-	y = limit;
+	y = self->ball_center.y;
     for(x = 0; x < surface->w; x++){
         pixels[y * surface->w + x] = white;
     }
@@ -365,453 +733,171 @@ SDL_Surface *attitude_indicator_draw_ball(AttitudeIndicator *self)
         }
     }
     SDL_UnlockSurface(surface);
-
-    return surface;
+    generic_layer_build_texture(&self->ball);
+#if USE_SDL_GPU
+    GPU_SetSnapMode(self->ball.texture, GPU_SNAP_NONE);
+#endif
 }
 
 /**
- * Draws a vertical pitch "ruler".
+ * @brief Internal helper function that draws the center marker
+ * (inverted V shape).
  *
- * Calling code must free the returned surface.
- * Internal use only
- *
- * TODO: Replace this with GenericRuler
- *
- * @param self a AttitudeIndicator
- * @param size The number of 10th graduations, both ways. A value of 2 means
- * etches from 20 to -20 degrees.
- * @param ppm Pixels per 2.5 etch. How much pixel a 2.5 degree interval
- * (base etching) does take.
- * @param font the PCF_Font used to draw the marks
+ * @param self an AttitudeIndicator
  */
-static SDL_Surface *attitude_indicator_draw_ruler(AttitudeIndicator *self, int size, int ppm, PCF_Font *font, SDL_Color *col)
+static void attitude_indicator_draw_center_marker(AttitudeIndicator *self)
 {
-    SDL_Surface *rv;
-	Uint32 *pixels;
-	int width, height;
-	int x, y;
-	int start_x, middle_x, end_x;
-	int middle_y;
+    SDL_Surface *canvas;
+    int width = nearest_oddf(0.23f*base_gauge_w(BASE_GAUGE(self))); /*We need a center pixel*/
+    int height = roundf(0.04*base_gauge_h(BASE_GAUGE(self)));
 
-//    int ppm = 9; /*17*/ /*pixels per mark*/
-    int hfactor = (20/2.5)*ppm + 1; /*20 is the span between -10 to 10*/
-	int yoffset = 10;
+    int base_width = roundf(0.053*base_gauge_w(BASE_GAUGE(self)));
+    int midpoint = width / 2;
 
-	/* Width: 57px wide for the 10s graduations plus 2x20 to allow space for the font*/
-	width = 57+(2*20);
-	middle_x = (57-1)/2 + 19;
-	 /* Height: hfactor px for +10 and -10 graduations by the size */
-	height = hfactor*size + 20;
-	printf("max height: %d\n", height-1); //166 values from 0 to 165
-	middle_y = ((hfactor*size)-1)/2.0 + yoffset;
+    generic_layer_init(&self->markers[MarkerCenter], width, height);
 
-	self->ruler_center.x = middle_x;
-	self->ruler_center.y = middle_y;
+    canvas = self->markers[MarkerCenter].canvas;
+    /*left triangle border*/
+    view_draw_line(canvas, 0, height - 1, midpoint, 0, &(SDL_BLACK));
+    view_draw_line(canvas, 0 + base_width, height - 1, midpoint, 0, &(SDL_BLACK));
 
-	rv = SDL_CreateRGBSurfaceWithFormat(0, width, height, 32, SDL_PIXELFORMAT_RGBA32);
-//	SDL_SetColorKey(rv, SDL_TRUE, SDL_UCKEY(rv));
-//	SDL_FillRect(rv, NULL, SDL_UCKEY(rv));
+    /*right triangle border*/
+    view_draw_line(canvas, (width-1) - base_width, height - 1, midpoint, 0, &(SDL_BLACK));
+    view_draw_line(canvas, width-1, height - 1, midpoint, 0, &(SDL_BLACK));
 
+    SDL_LockSurface(canvas);
 
-    SDL_LockSurface(rv);
-    pixels = rv->pixels;
-    Uint32 color = SDL_MapRGB(rv->format, col->r, col->g, col->b);
-    Uint32 mcolor = SDL_URED(rv);
+    /*paint inside the first triangle*/
+    Uint32 *pixels = canvas->pixels;
+    Uint32 black = SDL_UBLACK(canvas);
 
-	int grad_level;
-	int grad_sizes[] = {57,11,25,11};
+    SDL_Color yellow1_dim = {.r = 0xda, .g = 0xbd, .b = 0x30};
+    SDL_Color yellow1_bright = {.r = 0xfb, .g = 0xea, .b = 0x41};
+    SDL_Color yellow2_bright = {.r = 0xa3, .g = 0x97, .b = 0x00};
+    SDL_Color yellow2_dim = {.r = 0x7c, .g = 0x6b, .b = 0x07};
 
-	/*Go upwards*/
-	grad_level = 0;
-	for(y = middle_y; y >= 0+yoffset; y--){
-		if( (y-middle_y) % ppm == 0){
-			start_x = middle_x - (grad_sizes[grad_level]-1)/2;
-			end_x = middle_x + (grad_sizes[grad_level]-1)/2;
+    int starts[2] = {0, midpoint};
+    for(int y = height - 1; y >= 0; y--){
+        for(int i = 0, x; i < 2; i++){
+            int firstx, lastx, midx;
 
-			for( x = start_x; x <= end_x; x++){
-                pixels[y * rv->w + x] = color;
-			}
-            pixels[y * rv->w + middle_x] = mcolor;
+            /*find the triangle left edge first pixel*/
+            for(x = starts[i]; x < width && pixels[y * canvas->w + x] != black; x++);
+            if(x == width) continue;
 
-			grad_level = (grad_level < 3) ? grad_level + 1 : 0;
-		}
-	}
-	/*Go downwards*/
-	grad_level = 0;
-	for(y = middle_y; y < rv->h-yoffset; y++){
-		if( (y-middle_y) % ppm == 0){
-			start_x = middle_x - (grad_sizes[grad_level]-1)/2;
-			end_x = middle_x + (grad_sizes[grad_level]-1)/2;
+            /*advance to the first pixel inside the triangle*/
+            for(; x < width && pixels[y * canvas->w + x] == black; x++);
+            if(x == width) continue;
+            firstx = x;
 
-			for( x = start_x; x <= end_x; x++){
-                pixels[y * rv->w + x] = color;
-			}
-            pixels[y * rv->w + middle_x] = mcolor;
+            /*find the triangle right edge first pixel*/
+            for(; x < width && pixels[y * canvas->w + x] != black; x++);
+            if(x == width || (i < 1 && x >= midpoint)) continue; /*going past midpoint is outside of the triangle*/
+            lastx = x - 1;
 
-			grad_level = (grad_level < 3) ? grad_level + 1 : 0;
-		}
-	}
-    SDL_UnlockSurface(rv);
+            midx = roundf((firstx + lastx) / 2.0f);
+            for(x = firstx; x <= lastx; x++){
+                Uint32 color;
+                if(i == 0){
+                    color = (x <= midx)
+                                 ? SDLExt_ColorGradient(canvas->format, yellow1_dim, yellow1_bright, (float)(x-firstx) / (float)(midx-firstx))
+                                 : SDLExt_ColorGradient(canvas->format, yellow2_bright, yellow2_dim, (float)(x - midx) / (float)(lastx-midx));
+                }else{
+                    color = (x >= midx)
+                                 ? SDLExt_ColorGradient(canvas->format, yellow1_bright, yellow1_dim, (float)(x - midx) / (float)(lastx-midx))
+                                 : SDLExt_ColorGradient(canvas->format, yellow2_dim, yellow2_bright, (float)(x-firstx) / (float)(midx-firstx));
+                }
 
-    int current_grad;
-    Uint32 tcol; /*text color*/
-
-    tcol = SDL_MapRGB(rv->format, col->r, col->g, col->b);
-
-	/*Go upwards*/
-	current_grad = 0;
-	for(y = middle_y; y >= 0+yoffset; y--){
-		if((y-middle_y) % (4*ppm) == 0){ // 10 graduation
-			if(current_grad > 0){
-                PCF_FontWriteNumberAt(font,
-                    &current_grad, TypeInt, 2,
-                    tcol, false, rv,
-                    middle_x - (57-1)/2 - 4, y, LeftToCol | CenterOnRow
-                );
-                PCF_FontWriteNumberAt(font,
-                    &current_grad, TypeInt, 2,
-                    tcol, false, rv,
-                    middle_x + (57-1)/2 + 4, y, RightToCol | CenterOnRow
-                );
-			}
-			current_grad += 10;
-		}
-	}
-
-	/*Go downwards*/
-	current_grad = 0;
-	for(y = middle_y; y < rv->h-yoffset; y++){
-		if((y-middle_y) % (4*ppm) == 0){ // 10 graduation
-			if(current_grad > 0){
-                PCF_FontWriteNumberAt(font,
-                    &current_grad, TypeInt, 2,
-                    tcol, false, rv,
-                    middle_x - (57-1)/2 - 4, y, LeftToCol | CenterOnRow
-                );
-                PCF_FontWriteNumberAt(font,
-                    &current_grad, TypeInt, 2,
-                    tcol, false, rv,
-                    middle_x + (57-1)/2 + 4, y, RightToCol | CenterOnRow
-                );
-			}
-			current_grad += 10;
-		}
-	}
-
-    return rv;
-}
-
-
-/*TODO: This might go in a Ruler class*/
-int attitude_indicator_resolve_value(AttitudeIndicator *self, float value)
-{
-	float aval;
-	float ngrads;
-
-	aval = fabs(value);
-	if(aval == 0){
-		ngrads = 0;
-	}else if(!fmod(aval, 2.5)){
-		ngrads = aval/2.5;
-	}else if(!fmod(aval, 5.0)){
-		ngrads = aval/5;
-	}else if(!fmod(aval, 10)){
-		ngrads = aval/10;
-	}else {
-		ngrads = aval/2.5;
-	}
-
-	return self->common_center.y + sign(value) * round((ngrads * 9.0));
-}
-
-/*TODO: This might go in a Ruler class*/
-
-/* Returns a y increment from the position where the ball horizon is aligned with
- * the view "rubis".
- * */
-int attitude_indicator_resolve_increment(AttitudeIndicator *self, float value)
-{
-	float aval;
-	float ngrads;
-
-	aval = fabs(value);
-	if(aval == 0){
-		ngrads = 0;
-	}else if(!fmod(aval, 2.5)){
-		ngrads = aval/2.5;
-	}else if(!fmod(aval, 5.0)){
-		ngrads = aval/5;
-	}else if(!fmod(aval, 10)){
-		ngrads = aval/10;
-	}else {
-		ngrads = aval/2.5;
-	}
-
-	return sign(value) * round((ngrads * 9.0));
-}
-
-
-
-static SDL_Surface *attitude_indicator_get_etched_ball(AttitudeIndicator *self)
-{
-	if(!self->etched_ball.canvas){
-        SDL_Surface *ball, *ruler;
-		SDL_Rect ball_pos;
-		SDL_Rect ruler_pos;
-
-        ball = attitude_indicator_draw_ball(self);
-        ruler = attitude_indicator_draw_ruler(self, self->size, 9, resource_manager_get_font(TERMINUS_12), &SDL_WHITE);
-
-        generic_layer_init(&self->etched_ball, self->ball_all.w, self->ball_all.h);
-
-		/* First place the ball and the scale, such has the middle of the the scale is on
-		 * the same line as the "middle" of the ball. They both need to have the same y coordinate
-		 * on screen.
-		 * */
-		SDL_BlitSurface(ball, NULL, self->etched_ball.canvas, NULL);
-
-		ruler_pos.x = round(self->ball_all.w/2.0) - self->ruler_center.x;
-		ruler_pos.y = self->ball_horizon - self->ruler_center.y;
-
-		SDL_BlitSurface(ruler, NULL, self->etched_ball.canvas, &ruler_pos);
-
-        SDL_FreeSurface(ball);
-        SDL_FreeSurface(ruler);
-	}
-    generic_layer_build_texture(&self->etched_ball);
-
-	return self->etched_ball.canvas;
-}
-
-static void attitude_indicator_update_state(AttitudeIndicator *self, Uint32 dt)
-{
-    BaseAnimation *animation;
-
-    if(BASE_GAUGE(self)->nanimations > 0){
-        animation = BASE_GAUGE(self)->animations[0];
-        if(!animation->finished){
-            BASE_GAUGE(self->rollslip)->dirty = true;
+                if(y == height - 1 || firstx == lastx){
+                    pixels[y * canvas->w + x] = black;
+                }else if ( i == 0) {
+                    pixels[y * canvas->w + x] = color;
+                }else{ // i == 1
+                    pixels[y * canvas->w + x] = color;
+                }
+            }
         }
     }
-
-    /*First find out a view-sized window into the larger ball buffer for a 0deg pitch*/
-    self->state.win = (SDL_Rect){
-        .x = self->ball_center.x - (round(base_gauge_w(BASE_GAUGE(self))/2.0) -1), /*Is ball_window useless?*/
-        .y = self->ball_center.y - (self->common_center.y - 1),
-        .w = base_gauge_w(BASE_GAUGE(self)),
-        .h = base_gauge_h(BASE_GAUGE(self))
-    };
-    /*Then apply to correct y offset to account for pitch*/
-    self->state.win.y += attitude_indicator_resolve_increment(self, self->pitch * -1.0);
-
-    /* Now that we have the correct self->state.window, rotate it to account for roll
-     * The rotation center must be 40% of the height and middle width
-     * */
-    self->state.rcenter = (SDL_Point){
-        .x = self->state.win.x + (round(self->state.win.w/2.0)-1),
-        .y = self->state.win.y + (round(self->state.win.h*0.4)-1)
-    };
-
-    self->state.dst_clip = (SDL_Rect){
-        self->state.rcenter.x - self->state.win.x,
-        self->state.rcenter.y - self->state.win.y,
-        0,0
-    };
-#if !USE_SDL_GPU
-	if(self->roll != 0){
-        SDL_RenderCopyEx(self->renderer, self->ball_texture,
-            NULL, NULL,
-            self->roll, &self->state.rcenter,
-            SDL_FLIP_NONE
-        );
-	}else{
-        SDL_BlitSurface(self->etched_ball.canvas, NULL, self->state.rbuffer, NULL);
-    }
-#endif
-#if ENABLE_3D
-    int horizon_y = self->common_center.y-1;
-    int increment = 0;
-    increment = self->pitch * 7; /*7 pixels 1 degree*/
-    horizon_y += increment;
-
-    /*TODO: This Whole infinite horizon handling code
-     * should go in a common looping ruler handler
-     * that can handle both this and DigitBarrel
-     */
-    /*Resolve the heading value in a pixel x-coordinate in the image*/
-    int value_x = 0;
-    if(self->heading >= 0 && self->heading <= 230){
-        value_x = 1024 + self->heading / (1.0/8.0); /*degrees per pixel*/
-    }else if(self->heading >= 232 && self->heading <= 359){
-        float tmp = self->heading - 232;
-        value_x = 0 + tmp / (1.0/8.0);
-    }
-
-    /*
-     * Postionning / centering to have
-     * hz_srect.x + rubis = value_x
-     */
-    int rubis = self->common_center.x;
-    int xbegin = value_x - rubis;
-    int xend;
-    bool rpatch;
-    int xcursor = 0;
-    SDL_Rect hz_srects[3];
-    SDL_Rect hz_drects[3];
-    int npatches = 0;
-
-    if(xbegin < 0){ /* we went before the image begining and need to fill the left side*/
-        hz_srects[npatches].x = self->horizon_src->w-1 - abs(xbegin);
-        hz_srects[npatches].w = abs(xbegin);
-        hz_srects[npatches].y = 0;
-        hz_srects[npatches].h = self->horizon_src->h;
-
-        hz_drects[npatches].x = xcursor;
-        hz_drects[npatches].w = hz_srects[npatches].w;
-        //hz_drects[npatches].y = horizon_y - self->horizon_src->h;
-        hz_drects[npatches].y =  generic_layer_h(&self->phh_overlay)/2-1
-                               - hz_srects[npatches].h;
-        hz_drects[npatches].h = self->horizon_src->h;
-
-        xcursor += hz_drects[npatches].w;
-        xbegin = 0;
-        npatches++;
-    }
-    hz_srects[npatches].x = xbegin;
-    hz_srects[npatches].w = generic_layer_w(&self->phh_overlay);
-    hz_srects[npatches].y = 0;
-    hz_srects[npatches].h = self->horizon_src->h;
-
-    xend = hz_srects[npatches].x + hz_srects[npatches].w;
-    if(xend > self->horizon_src->w-1){
-        hz_srects[npatches].w = self->horizon_src->w - hz_srects[npatches].x;
-    }
-
-    hz_drects[npatches].x = xcursor;
-    hz_drects[npatches].w = hz_srects[npatches].w;
-    hz_drects[npatches].y =  generic_layer_h(&self->phh_overlay)/2-1
-                           - hz_srects[npatches].h;
-    hz_drects[npatches].h = self->horizon_src->h;
-
-    xcursor += hz_drects[npatches].w;
-    npatches++;
-
-    if(xend > self->horizon_src->w-1){
-        int pixels = xend - self->horizon_src->w-1;
-        hz_srects[npatches].x = 0;
-        hz_srects[npatches].w = pixels;
-        hz_srects[npatches].y = 0;
-        hz_srects[npatches].h = self->horizon_src->h;
-
-        hz_drects[npatches].x = xcursor;
-        hz_drects[npatches].w = hz_srects[npatches].w;
-        hz_drects[npatches].y =  generic_layer_h(&self->phh_overlay)/2-1
-                               - hz_srects[npatches].h;
-        hz_drects[npatches].h = self->horizon_src->h;
-
-        npatches++;
-    }
-
-    if(!self->phh_inited){
-        /*First time, draw the full overlay*/
-        SDL_FillRect(self->phh_overlay.canvas, NULL, 0x00000000);
-        for(int i = 0; i < npatches; i++){
-            SDL_BlitSurface(
-                self->horizon_src, &hz_srects[i],
-                self->phh_overlay.canvas, &hz_drects[i]
-            );
-        }
-
-        SDL_Rect pitch_loc = {
-            .x =  generic_layer_w(&self->phh_overlay)/2 - 1
-                - self->pitch_ruler->w/2 + 1,
-            .y = 0,
-            .w = self->pitch_ruler->w,
-            .h = self->pitch_ruler->h
-        };
-        SDL_BlitSurface(self->pitch_ruler, NULL,
-                        self->phh_overlay.canvas, &pitch_loc);
-        self->phh_inited = true;
-    }else{
-        /* Then only redraw the changed parts.
-         * Around 800x(!) faster measured on 1k/2k frames*/
-        SDL_Rect hhz_line = {
-            .x = 0,
-            .y = generic_layer_h(&self->phh_overlay)/2-1
-                 - self->horizon_src->h,
-            .w = generic_layer_w(&self->phh_overlay),
-            .h = self->horizon_src->h
-        };
-        for(int i = 0; i < npatches; i++){
-            SDL_BlitSurface(
-                self->horizon_src, &hz_srects[i],
-                self->phh_overlay.canvas, &hz_drects[i]
-            );
-        }
-
-        SDL_Rect pitch_src = {
-            .x = 0,
-            .y = self->pitch_ruler->h/2 - self->horizon_src->h,
-            .w = self->pitch_ruler->w,
-            .h = self->horizon_src->h
-        };
-        SDL_Rect pitch_loc = {
-            .x =  generic_layer_w(&self->phh_overlay)/2 - 1
-                - self->pitch_ruler->w/2 + 1,
-            .y = generic_layer_h(&self->phh_overlay)/2-1
-                 - self->horizon_src->h,
-            .w = self->pitch_ruler->w,
-            .h = self->horizon_src->h
-        };
-        SDL_BlitSurface(self->pitch_ruler, &pitch_src,
-                        self->phh_overlay.canvas, &pitch_loc);
-    }
-    generic_layer_update_texture(&self->phh_overlay);
-
-    self->state.phh_drect = (SDL_Rect){
-        .x = base_gauge_w(BASE_GAUGE(self))/2 - self->phh_overlay.texture->w/2 + 1,
-        .y = horizon_y - (self->phh_overlay.texture->h/2-1),
-        .w = self->phh_overlay.texture->w,
-        .h = self->phh_overlay.texture->h
-    };
-
-    self->state.phh_rcenter.x = self->phh_overlay.texture->w/2;
-    self->state.phh_rcenter.y = self->phh_overlay.texture->h/2 - increment;
-#endif //ENABLE_3D
+    SDL_UnlockSurface(canvas);
 }
 
-static void attitude_indicator_render(AttitudeIndicator *self, Uint32 dt, RenderContext *ctx)
+/**
+ * @brief Internal helper function that draws left and right side markers
+ * (arrow shape).
+ *
+ * @param self an AttitudeIndicator
+ * @param type The type of marker to draw: MarkerLeft or MarkerRight.
+ */
+static void attitude_indicator_draw_side_marker(AttitudeIndicator *self, ElementType type)
 {
-#if USE_SDL_GPU
-    if(self->mode == AI_MODE_2D){
-        base_gauge_blit_rotated_texture(BASE_GAUGE(self), ctx,
-            self->etched_ball.texture,
-            NULL,
-            -self->roll,
-            &self->state.rcenter,
-            NULL,
-            &self->state.dst_clip);
-    }else{
-#if ENABLE_3D
-        base_gauge_blit_rotated_texture(BASE_GAUGE(self), ctx,
-            self->phh_overlay.texture,
-            NULL,
-            -self->roll,
-            &self->state.phh_rcenter,
-            &self->state.phh_drect,
-            NULL
-        );
-
-#endif
-    }
+    SDL_Surface *canvas;
+#if 1
+    int width = roundf(0.045f*base_gauge_w(BASE_GAUGE(self)));
+    int height = nearest_oddf(0.012*base_gauge_h(BASE_GAUGE(self)));
 #else
-    base_gauge_blit(BASE_GAUGE(self), ctx,
-        self->state.rbuffer,
-        &self->state.win,
-        NULL
-    );
+    int width = 24;
+    int height = 7;
 #endif
-    base_gauge_blit_layer(BASE_GAUGE(self), ctx, &self->markers[MARKER_LEFT], NULL, &self->locations[MARKER_LEFT]);
-    base_gauge_blit_layer(BASE_GAUGE(self), ctx, &self->markers[MARKER_RIGHT], NULL, &self->locations[MARKER_RIGHT]);
-    base_gauge_blit_layer(BASE_GAUGE(self), ctx, &self->markers[MARKER_CENTER], NULL, &self->locations[MARKER_CENTER]);
+
+    int midpoint = height / 2;
+
+    int nose_height = roundf(1/3.0f * height);
+    int nose_first_y = 0 + nose_height;
+    int nose_last_y = (height - 1) - nose_height;
+
+    generic_layer_init(&self->markers[type], width, height);
+    canvas = self->markers[type].canvas;
+
+    SDL_LockSurface(canvas);
+    Uint32 *pixels = canvas->pixels;
+    Uint32 black = SDL_UBLACK(canvas);
+    Uint32 yellow1 = SDL_MapRGB(canvas->format, 0xff, 0xff, 0x00);
+    Uint32 yellow2 = SDL_MapRGB(canvas->format, 0x83, 0x81, 0x00);
+    Uint32 yellow3 = SDL_MapRGB(canvas->format, 0xc3, 0xc3, 0x17);
+
+    SDL_Color yellow1_start = {.r = 0xda, .g = 0xbd, .b = 0x30};
+    SDL_Color yellow1_end = {.r = 0xfb, .g = 0xea, .b = 0x41};
+    SDL_Color yellow2_start = {.r = 0xa3, .g = 0x97, .b = 0x00};
+    SDL_Color yellow2_end = {.r = 0x7c, .g = 0x6b, .b = 0x07};
+
+    /*Nose height will also be the number of slope rows*/
+    int lastx = (type == MarkerLeft) ? (width-1) - nose_height : width - 1;
+    int firstx = (type == MarkerLeft) ? 0 : nose_height;
+
+    for(int x = firstx; x <= lastx; x++){
+        pixels[0 * canvas->w + x] = black;
+    }
+    for(int x = firstx; x <= lastx; x++){
+        pixels[(height-1) * canvas->w + x] = black;
+    }
+
+    for(int y = 1; y < height-1; y++){
+        if(y >= nose_first_y && y <= nose_last_y){
+                lastx = width - 1;
+                firstx = 0;
+        }else{
+            if(y < nose_first_y){
+                if(type == MarkerLeft)
+                    lastx++;
+                else
+                    firstx--;
+            }else{
+                if(type == MarkerLeft)
+                    lastx--;
+                else
+                    firstx++;
+            }
+        }
+
+        pixels[y * canvas->w + firstx] = black;
+        Uint32 color = (y <= midpoint)
+                     ? SDLExt_ColorGradient(canvas->format, yellow1_start, yellow1_end, (float)y / (float)midpoint)
+                     : SDLExt_ColorGradient(canvas->format, yellow2_start, yellow2_end, (float)(y - midpoint) / (float)(height - 1 - midpoint - 1));
+        for(int x = firstx+1; x < lastx; x++){
+            pixels[y * canvas->w + x] = color;
+        }
+        pixels[y * canvas->w + lastx] = black;
+    }
+
+    SDL_UnlockSurface(canvas);
 }
