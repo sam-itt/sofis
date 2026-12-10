@@ -390,7 +390,7 @@ int main(int argc, char **argv)
 
 #if ENABLE_3D
     TerrainViewer *viewer;
-    viewer = terrain_viewer_new(-0.2);
+    viewer = terrain_viewer_new((SCREEN_WIDTH*1.0f)/(SCREEN_HEIGHT*1.0f), -0.20f);
 #endif
 
     done = false;
