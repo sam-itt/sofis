@@ -27,6 +27,11 @@ typedef struct{
     SDL_Rect *portion; /*Portion of the gauge to render*/
 }RenderContext;
 
+typedef enum{
+    DST_TYPE_A,
+    DST_TYPE_B
+}DstCoordType;
+
 typedef void  (*RenderFunc)(void *self, Uint32 dt, RenderContext *ctx);
 typedef void  (*StateUpdateFunc)(void *self, Uint32 dt);
 typedef void* (*DisposeFunc)(void *self);
@@ -119,4 +124,9 @@ int base_gauge_blit_rotated_texture(BaseGauge *self, RenderContext *ctx,
                                     GPU_Image *src, SDL_Rect *srcrect,
                                     double angle, SDL_Point *about,
                                     SDL_Rect *dstrect, SDL_Rect *clip);
+
+int base_gauge_blit_rotated_layer(BaseGauge *self, RenderContext *ctx,
+                                  GenericLayer *src, SDL_Rect *srcrect,
+                                  double angle, SDL_Point *pivot,
+                                  SDL_Point *dst, DstCoordType type);
 #endif /* BASE_GAUGE_H */

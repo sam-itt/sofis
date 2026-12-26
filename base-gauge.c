@@ -16,6 +16,10 @@
 #include "sdl-colors.h"
 #include "view.h"
 
+#if !USE_SDL_GPU
+#include "sdl-ext.h"
+#endif
+
 #define ALLOC_CHUNK 4
 #define ENABLE_SDL_GPU_FUNNY_COORDS 1
 
@@ -509,49 +513,238 @@ void base_gauge_draw_static_font_rect_patch(BaseGauge *self, RenderContext *ctx,
 #endif
 }
 
-
+/**
+ * @brief Blits (hardware accelerated) the @p src texture to the gauge with a rotation of @p angle degrees.
+ *
+ * The destination can be specified in two ways:
+ * 1. Type B: @p dst_point is not NULL, in which case it specifies the point in
+ * the gauge coordinate space where the @p pivot point will be placed.
+ * 2. Type A: This mode is selected when @p dst_point is NULL. @p pivot
+ * will be placed at @p dstrect top-left corner. If @p dstrect is NULL, the
+ * whole gauge will be used as the destination rectangle, i.e @p pivot will
+ * be placed at the top-left corner of the gauge.
+ *
+ * When using type B coordinates, both @p pivot and @p dst_point refer to the
+ * same point, in two different coordinate spaces. @p pivot is expressed in the
+ * source coordinate space (i.e. 0,0 is the top-left corner of @p src, optionaly
+ * clipped by @p srcrect, meaning that if @p srcrect is present, 0,0 is the top
+ * left corner of the @p src region selected by @p srcrect) and @p dst_point is
+ * expressed in the gauge coordinate space (i.e. 0,0 is the top-left corner of
+ * the gauge).
+ *
+ * @param self a BaseGauge
+ * @param ctx the RenderContext to use for the blit
+ * @param src the texture to blit from
+ * @param srcrect the area of @p src to copy, NULL for the whole image
+ * @param angle the angle to rotate the source by, in degrees. Rotation will be
+ * done about the @p pivot point.
+ * @param pivot the point in the source coordinate space to rotate around,
+ * NULL for the center of the source rectangle (or the whole image if @p srcrect
+ * is NULL)
+ * @param dstrect the area to blit to, in the gauge coordinate space, NULL for
+ * the whole gauge. Only used in Type A mode.
+ * @param dst_point the point in the gauge coordinate space where the @p
+ * pivot point will be placed. If NULL, Type A mode is used.
+ *
+ * TODO: Replace dstrect SDL_Rect by a SDL_Point.
+ *
+ * @return 0 on success, -1 on error.
+ */
 int base_gauge_blit_rotated_texture(BaseGauge *self, RenderContext *ctx,
                                     GPU_Image *src, SDL_Rect *srcrect,
-                                    double angle, SDL_Point *about,
-                                    SDL_Rect *dstrect, SDL_Rect *clip)
+                                    double angle, SDL_Point *pivot,
+                                    SDL_Rect *dstrect, SDL_Rect *dst_point)
 {
     SDL_Rect fdst; /*final destination*/
-    SDL_Rect fclip; /*final clip*/
+    SDL_Point fdst_point;
 
-    if(dstrect){
-        fdst = rect_offset(dstrect, ctx->location);
-    }else{
-        fdst = (SDL_Rect){
+
+    pivot = pivot ? pivot : (srcrect ? &(SDL_Point){.x = srcrect->w/2, .y = srcrect->h/2}
+                                                 : &(SDL_Point){.x = src->w/2, .y = src->h/2});
+
+    if(dst_point){ /* we have type B coordinates in dst_point */
+        fdst = rect_offset(dst_point, ctx->location);
+        fdst_point = (SDL_Point){
+            .x = fdst.x,
+            .y = fdst.y,
+        };
+    }else{ /* we either have type A coordinates in dstrect or a NULL dstrect meaning all the gauge*/
+        dstrect = dstrect ? dstrect : &(SDL_Rect){
             .x = 0,
             .y = 0,
             .w = base_gauge_w(self),
             .h = base_gauge_h(self)
         };
-        fdst = rect_offset(&fdst, ctx->location);
+        fdst = rect_offset(dstrect, ctx->location);
+        fdst_point = (SDL_Point){
+            .x = fdst.x + pivot->x,
+            .y = fdst.y + pivot->y,
+        };
     }
-    if(clip)
-        fclip = rect_offset(clip, ctx->location);
 
-    about = about ? about : (srcrect ? &(SDL_Point){.x = srcrect->w/2, .y = srcrect->h/2}
-                                     : &(SDL_Point){.x = src->w/2, .y = src->h/2});
+    GPU_BlitTransformX(src,
+        srcrect ? &rectf(srcrect) : NULL,
+        ctx->target.target,
+        fdst_point.x, fdst_point.y,
+        pivot->x, pivot->y,
+        angle, 1,1
+    );
+    return 0;
+}
 
-	if(!clip){
-		GPU_BlitRectX(src,
-			srcrect ? &rectf(srcrect) : NULL,
-			ctx->target.target,
-			&rectf(&fdst),
-			angle,
-			about->x, about->y,
-			GPU_FLIP_NONE
-		);
-	}else{
-		GPU_BlitTransformX(src,
-			srcrect ? &rectf(srcrect) : NULL,
-			ctx->target.target,
-			fclip.x, fclip.y,
-			about->x, about->y,
-			angle, 1,1
-		);
-	}
-    return 1;
+/**
+ * @brief Blits (software rendering) the @p src surface to the gauge with a rotation of @p angle degrees.
+ *
+ * The destination can be specified in two ways:
+ * 1. Type B: @p dst_point is not NULL, in which case it specifies the point in
+ * the gauge coordinate space where the @p pivot point will be placed.
+ * 2. Type A: This mode is selected when @p dst_point is NULL. @p pivot
+ * will be placed at @p dstrect top-left corner. If @p dstrect is NULL, the
+ * whole gauge will be used as the destination rectangle, i.e @p pivot will
+ * be placed at the top-left corner of the gauge.
+ *
+ * @param self a BaseGauge
+ * @param ctx the RenderContext to use for the blit
+ * @param src the surface to blit from
+ * @param srcrect the area of @p src to copy, NULL for the whole image
+ * @param angle the angle to rotate the source by, in degrees. Rotation will be
+ * done about the @p pivot point.
+ * @param pivot the point in the source coordinate space to rotate around,
+ * NULL for the center of the source rectangle (or the whole image if @p srcrect
+ * is NULL)
+ * @param dstrect the area to blit to, in the gauge coordinate space, NULL for
+ * the whole gauge. Only used in Type A mode.
+ * @param dst_point the point in the gauge coordinate space where the @p
+ * pivot point will be placed. If NULL, Type A mode is used.
+ *
+ * TODO: Replace dstrect SDL_Rect by a SDL_Point.
+ *
+ * @return 0 on success, -1 on error.
+ */
+int base_gauge_blit_rotated(BaseGauge *self, RenderContext *ctx,
+                            SDL_Surface *src, SDL_Rect *srcrect,
+                            double angle, SDL_Point *pivot,
+                            SDL_Rect *dstrect, SDL_Point *dst_point)
+{
+#if !USE_SDL_GPU
+    SDL_Rect dst_center_rect;
+    SDL_Point fdst; /*final destination*/
+
+    if(dst_point){ /* we have type B coordinates in dst_point */
+        fdst = (SDL_Point){
+            .x = dst_point->x + ctx->location->x,
+            .y = dst_point->y + ctx->location->y
+        };
+
+        /* SDLExt_BlitSurfaceEx (SDL_RenderCopyEx) expects A-type coordinates */
+        dst_center_rect = (SDL_Rect){
+            .x = fdst.x - pivot->x,
+            .y = fdst.y - pivot->y,
+            .w = srcrect ? srcrect->w : src->w,
+            .h = srcrect ? srcrect->h : src->h
+        };
+    }else{ /* we either have type A coordinates in dstrect or a NULL dstrect meaning all the gauge*/
+        dstrect = dstrect ? dstrect : &(SDL_Rect){
+            .x = 0,
+            .y = 0,
+            .w = base_gauge_w(self),
+            .h = base_gauge_h(self)
+        };
+        dst_center_rect = rect_offset(dstrect, ctx->location);
+    }
+    return SDLExt_BlitSurfaceEx(ctx->target.surface, src,
+        srcrect, &dst_center_rect,
+        angle, pivot,
+        SDL_FLIP_NONE
+    );
+#endif /* !USE_SDL_GPU */
+}
+
+/**
+ * @brief Blits the @p src GenericLayer to the gauge with a rotation.
+ *
+ * This function will take care of using hardware acceleration if available and
+ * fallback to software rendering otherwise.
+ *
+ * The destination can be specified in two ways, selected by @p type:
+ * 1. Type B (DST_TYPE_B): @p dst holds the point in the gauge coordinate space
+ * where the @p pivot point will be placed.
+ * 2. Type A (DST_TYPE_A): @p dst holds the coordinates (in gauge space) where
+ * the top-left point of @p srcrect will be placed. If @p src is NULL, the whole
+ * source will be used and its top-left corner will be placed at @p dst on the
+ * gauge.
+ *
+ * @param self a BaseGauge
+ * @param ctx the RenderContext to use for the blit
+ * @param src the GenericLayer to blit from
+ * @param srcrect the area of @p src to copy, NULL for the whole image.
+ * @param angle the angle to rotate the source by, in degrees. Rotation will be
+ * done about the @p pivot point.
+ * @param pivot the point in @p src (or @p srcrect if present) coordinate space
+ * to rotate around. If NULL, the center of the @p srcrect (or the whole
+ * image) will be used.
+ * @param dst the point in the destination coordinate space to refer to.
+ * @param type the type of coordinates used in @p dst, either DST_TYPE_A or
+ * DST_TYPE_B.
+ *
+ * @return 0 on success, -1 on error.
+ *
+ * @see base_gauge_blit_rotated_texture
+ * @see base_gauge_blit_rotated
+ */
+int base_gauge_blit_rotated_layer(BaseGauge *self, RenderContext *ctx,
+                                  GenericLayer *src, SDL_Rect *srcrect,
+                                  double angle, SDL_Point *pivot,
+                                  SDL_Point *dst, DstCoordType type)
+{
+
+
+    srcrect = srcrect ? srcrect : &(SDL_Rect){
+        .x = 0, .y = 0,
+        .w = generic_layer_w(src), .h = generic_layer_h(src)
+    };
+    pivot = pivot ? pivot : &(SDL_Point){
+        .x = srcrect->w/2,
+        .y = srcrect->h/2
+    };
+
+    if(type == DST_TYPE_A){ //dst in the coordinate of the top-left point of a destination rectangle
+        SDL_Rect dstrect = {
+            .x = dst->x,
+            .y = dst->y,
+            .w = srcrect->w,
+            .h = srcrect->h
+        };
+#if USE_SDL_GPU
+        return base_gauge_blit_rotated_texture(self, ctx,
+            src->texture, srcrect,
+            angle, pivot,
+            &dstrect, NULL
+        );
+#else
+        return base_gauge_blit_rotated(self, ctx,
+            src->canvas, srcrect,
+            angle, pivot,
+            &dstrect, NULL
+        );
+#endif
+    }else{ //dst is the coordinates (in gauge space) where the point pivot will be placed.
+        SDL_Rect *dst_rect = &(SDL_Rect){
+            .x = dst->x,
+            .y = dst->y,
+        };
+#if USE_SDL_GPU
+        return base_gauge_blit_rotated_texture(self, ctx,
+            src->texture, srcrect,
+            angle, pivot,
+            NULL, dst_rect
+        );
+#else
+        return base_gauge_blit_rotated(self, ctx,
+            src->canvas, srcrect,
+            angle, pivot,
+            NULL, dst
+        );
+#endif
+    }
 }

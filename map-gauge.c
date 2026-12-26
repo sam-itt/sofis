@@ -599,19 +599,16 @@ static void map_gauge_render(MapGauge *self, Uint32 dt, RenderContext *ctx)
         );
     }
     if(self->state.marker_src.x >= 0){
-#if 0
-        base_gauge_blit_layer(BASE_GAUGE(self), ctx,
-            &self->marker,
-            &self->state.marker_src,
-            &self->state.marker_dst
+        SDL_Point dst_point = (SDL_Point){
+            .x = self->state.marker_dst.x,
+            .y = self->state.marker_dst.y
+        };
+
+        base_gauge_blit_rotated_layer(BASE_GAUGE(self), ctx,
+            &self->marker.layer, &self->state.marker_src,
+            self->marker.heading, NULL, //center pivot on the marker
+            &dst_point, DST_TYPE_A
         );
-#endif
-        base_gauge_blit_rotated_texture(BASE_GAUGE(self), ctx,
-            self->marker.layer.texture, &self->state.marker_src,
-            self->marker.heading,
-            NULL,
-            &self->state.marker_dst,
-            NULL);
     }
     base_gauge_draw_outline(BASE_GAUGE(self), ctx, &SDL_WHITE, NULL);
 }

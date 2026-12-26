@@ -7,6 +7,7 @@ SFS_HOME=\".\"
 
 SRCDIR=.
 TBDIR=$(SRCDIR)/testbench
+SDL_EXT=$(SRCDIR)/sdl-ext
 FG_IO=$(SRCDIR)/fg-io
 FGCONN=$(FG_IO)/flightgear-connector
 FGTAPE=$(FG_IO)/fg-tape
@@ -23,6 +24,7 @@ endif
 CC=gcc
 CFLAGS=$(OPT_CFLAGS) `pkg-config glib-2.0 sdl2 SDL2_image libgps --cflags` \
 	   -I$(SRCDIR) \
+	   -I$(SDL_EXT) \
 	   -I$(SRCDIR)/widgets \
 	   -I$(SRCDIR)/dialogs \
 	   -I$(SRCDIR)/sdl-pcf/src \
@@ -61,6 +63,9 @@ SRC+= $(filter-out $(BNO080)/test.c, $(wildcard $(BNO080)/*.c))
 ifeq ($(ENABLE_3D), 1)
 SRC+= $(filter-out $(FG_ROAM)/src/view-gl.c, $(wildcard $(FG_ROAM)/src/*.c))
 endif
+ifneq ($(USE_SDL_GPU), 1)
+SRC+= $(wildcard $(SDL_EXT)/*.c)
+endif
 OBJ= $(SRC:.c=.o)
 MAIN_OBJ=main.o
 
@@ -84,7 +89,7 @@ testbench: $(TB_BIN)
 .PHONY: clean mrproper
 
 clean:
-	rm -rf *.o sdl-pcf/src/*.o fg-roam/src/*.o fg-io/fg-tape/*.o sensors/*.o widgets/*.o dialogs/*.o testbench/*.o
+	rm -rf ${OBJ} ${MAIN_OBJ} ${TB_BIN}
 
 mrproper: clean
 	rm -rf $(EXEC)

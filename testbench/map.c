@@ -13,6 +13,7 @@
 #include <SDL2/SDL.h>
 #include <SDL_gpu.h>
 
+#include "SDL_keycode.h"
 #include "base-gauge.h"
 #include "base-widget.h"
 #include "basic-hud.h"
@@ -49,12 +50,13 @@
 
 #define SCREEN_WIDTH 640
 #define SCREEN_HEIGHT 480
+#define HEADING_INC 5.0f
 
 //#define SCREEN_WIDTH 800
 //#define SCREEN_HEIGHT 480
 
 MapGauge *map = NULL;
-
+float heading = 0.0f;
 
 
 
@@ -87,6 +89,18 @@ bool handle_keyboard(SDL_KeyboardEvent *event, Uint32 elapsed)
         case SDLK_KP_MINUS:
             map_gauge_set_level(map, map->level-1);
             break;
+        case SDLK_PAGEDOWN:
+            heading += HEADING_INC;
+            map_gauge_set_marker_heading(map, heading);
+            break;
+        case SDLK_PAGEUP:
+            heading += HEADING_INC;
+            map_gauge_set_marker_heading(map, heading);
+            break;
+        case  SDLK_SPACE:
+            printf("Marker position: x:%d y:%d\nMarker heading: %0.2f\n",
+                map->marker.x, map->marker.y, map->marker.heading
+            );
         default:
             break;
     }

@@ -77,7 +77,7 @@ RollSlipGauge *roll_slip_gauge_init(RollSlipGauge *self)
         32, SDL_PIXELFORMAT_RGBA32
     );
     self->renderer = SDL_CreateSoftwareRenderer(self->state.rbuffer);
-    self->arc_texture = SDL_CreateTextureFromSurface(self->renderer, tmp);
+    self->arc_texture = SDL_CreateTextureFromSurface(self->renderer, self->arc.canvas);
 #endif
 
 	return self;
