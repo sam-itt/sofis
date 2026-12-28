@@ -377,9 +377,9 @@ bool generic_ruler_get_size_request(GenericRuler *self, int8_t precision,
             right = SDLExt_RectLastX(&m_rect) - SDLExt_RectMidX(&m_rect);//We need 'right' more pixels on the right
         }
 
-        if(markings_location == Top){
+        if(markings_location & Top){
             top = text_margin + glyph_height;
-        }else if (markings_location == Bottom){
+        }else if(markings_location & Bottom){
             bottom = text_margin + glyph_height;
         }else{
             printf("GenericRuler: Unsupported Etching location for Horizontal orientation\n");
@@ -409,9 +409,9 @@ bool generic_ruler_get_size_request(GenericRuler *self, int8_t precision,
          * write. It also just happens that we've
          * just measured it's size in m_rect.
          * */
-        if(markings_location == Left){
+        if(markings_location & Left){
             left = m_rect.w + text_margin;
-        }else if (markings_location == Right) {
+        }if(markings_location & Right){
             right = m_rect.w + text_margin;
         }else{
             printf("GenericRuler: Unsupported Etching location for Vertical orientation\n");
