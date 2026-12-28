@@ -17,6 +17,10 @@ BNO080=$(SRCDIR)/sensors/bno080
 
 ifeq ($(BUILD_MODE),debug)
 	OPT_CFLAGS=-O0 -g3
+	ifeq ($(ENABLE_ASAN), 1)
+		OPT_CFLAGS+=-fsanitize=address
+		OPT_LDFLAGS=-lasan
+	endif
 else
 	OPT_CFLAGS=-O2
 endif
@@ -50,7 +54,7 @@ CFLAGS=$(OPT_CFLAGS) `pkg-config glib-2.0 sdl2 SDL2_image libgps --cflags` \
 	   -DHAVE_CREATE_PATH \
 	   -DHAVE_HTTP_DOWNLOAD_FILE \
 	   -DHAVE_IGN_OACI_MAP=$(HAVE_IGN_OACI_MAP)
-LDFLAGS=-lz -lm `pkg-config glib-2.0 sdl2 SDL2_image libgps --libs` -Wl,--as-needed -lSDL2_gpu -l$(GL_LIB) -lpthread -lcurl
+LDFLAGS=$(OPT_LDFLAGS) -lz -lm `pkg-config glib-2.0 sdl2 SDL2_image libgps --libs` -Wl,--as-needed -lSDL2_gpu -l$(GL_LIB) -lpthread -lcurl
 EXEC=sofis
 SRC= $(filter-out $(SRCDIR)/main.c, $(wildcard $(SRCDIR)/*.c))
 SRC+= $(wildcard $(SRCDIR)/widgets/*.c)
